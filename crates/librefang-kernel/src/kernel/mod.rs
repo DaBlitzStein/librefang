@@ -1756,6 +1756,26 @@ impl LibreFangKernel {
 // Approval resolution helpers (Step 5)
 // ---------------------------------------------------------------------------
 
+/// Build the terminal (deny / timeout) message for a deferred tool.
+///
+/// When the deferred payload carried a taint-egress marker, the message is the
+/// same redacted taint violation the block path would have surfaced, plus a
+/// machine-readable reason code (`TAINT_APPROVAL_DENIED` /
+/// `TAINT_APPROVAL_TIMEOUT`). Otherwise it is the plain approval message.
+///
+/// Split out as a free function so the deny/timeout reason codes are covered by
+/// a unit test that does not need a booted kernel.
+pub(crate) fn deferred_terminal_message(
+    deferred: &librefang_types::tool::DeferredToolExecution,
+    reason_code: &str,
+    plain: String,
+) -> String {
+    match &deferred.taint_egress {
+        Some(a) => format!("{} ({reason_code})", a.violation),
+        None => plain,
+    }
+}
+
 impl LibreFangKernel {
     /// Render an agent identifier for human-facing messages: `"name" (short-id)`
     /// when the agent is in the registry, otherwise the raw id verbatim.
@@ -1874,15 +1894,23 @@ impl LibreFangKernel {
             },
             ApprovalDecision::Denied => ToolResult::with_status(
                 deferred.tool_use_id.clone(),
-                format!(
-                    "Tool '{}' was denied by human operator.",
-                    deferred.tool_name
+                deferred_terminal_message(
+                    &deferred,
+                    "TAINT_APPROVAL_DENIED",
+                    format!(
+                        "Tool '{}' was denied by human operator.",
+                        deferred.tool_name
+                    ),
                 ),
                 ToolExecutionStatus::Denied,
             ),
             ApprovalDecision::TimedOut => ToolResult::with_status(
                 deferred.tool_use_id.clone(),
-                format!("Tool '{}' approval request expired.", deferred.tool_name),
+                deferred_terminal_message(
+                    &deferred,
+                    "TAINT_APPROVAL_TIMEOUT",
+                    format!("Tool '{}' approval request expired.", deferred.tool_name),
+                ),
                 ToolExecutionStatus::Expired,
             ),
             ApprovalDecision::ModifyAndRetry { feedback } => ToolResult::with_status(
@@ -1904,13 +1932,14 @@ impl LibreFangKernel {
         // the resolution signal. Fall back to direct session mutation only when the
         // agent is not currently reachable.
         if !self.notify_agent_of_resolution(&agent_id, &deferred, &decision, &result) {
-            self.replace_tool_result_in_session(
-                &agent_id,
-                deferred.session_id,
-                &deferred.tool_use_id,
-                &result,
-            )
-            .await;
+            let patched = self
+                .replace_tool_result_in_session(
+                    &agent_id,
+                    deferred.session_id,
+                    &deferred.tool_use_id,
+                    &result,
+                )
+                .await;
             // Patching the session updates the on-disk tool_result but
             // does NOT fire a new agent turn. After a channel-originated
             // tool call, the LLM responded to the original `WaitingApproval`
@@ -1925,8 +1954,23 @@ impl LibreFangKernel {
             // at `tool_call.rs::825-865` so the LLM sees the same
             // payload shape whether it was live during the resolve or
             // resumed from idle.
-            self.wake_agent_after_approval(&agent_id, &deferred, &decision, &result)
-                .await;
+            //
+            // A session-targeted wake runs only when the patch landed: if the session was deleted, reset or belongs to another agent, `send_message_full` would otherwise create a fresh session holding only the synthetic continuation and bill a full LLM turn for it.
+            // Channel session ids are derived deterministically, so the channel wake keeps running regardless.
+            let channel_target = matches!(
+                approval_resume_target(&deferred),
+                ApprovalResumeTarget::Channel { .. }
+            );
+            if patched || channel_target {
+                self.wake_agent_after_approval(&agent_id, &deferred, &decision, &result)
+                    .await;
+            } else {
+                debug!(
+                    agent_id = %agent_id,
+                    tool_use_id = %deferred.tool_use_id,
+                    "Approval resolved but the originating session was not patched — skipping the session wake"
+                );
+            }
         }
     }
 
@@ -1935,16 +1979,10 @@ impl LibreFangKernel {
     /// just-patched tool_result, and generates a response that flows
     /// back to the originating channel.
     ///
-    /// A non-channel turn that carries a `session_id` (the REST
-    /// `POST /api/agents/{id}/message` path) is resumed in that session with
-    /// no outbound routing: the continuation turn is persisted, so the client
-    /// polling the session sees the resolved result instead of a stalled
-    /// `waiting_approval` (#8709).
+    /// A non-channel turn that carries a `session_id` (e.g. the REST `POST /api/agents/{id}/message` path, but also cron, triggers, `agent_send` and ACP turns) is resumed in that session with no outbound routing: the continuation turn is persisted, so the client polling the session sees the resolved result instead of a stalled `waiting_approval` (#8709).
     ///
     /// No-op when:
-    /// - The deferred execution carries neither a channel/sender pair nor a
-    ///   session id (inline-blocking `request_approval` from a source that
-    ///   tracks neither) — there is nowhere to resume.
+    /// - The deferred execution carries neither a channel/sender pair nor a session id (inline-blocking `request_approval` from a source that tracks neither) — there is nowhere to resume.
     /// - The kernel self-handle is unavailable (early boot / shutdown).
     /// - `send_message_full` fails — logged at WARN; the patched
     ///   session is still on disk so the next user-initiated turn will
@@ -2226,7 +2264,7 @@ impl LibreFangKernel {
         &self,
         deferred: &librefang_types::tool::DeferredToolExecution,
     ) -> Result<librefang_types::tool::ToolResult, String> {
-        use librefang_runtime::tool_runner::execute_tool_raw;
+        use librefang_runtime::tool_runner::execute_tool_raw_with_taint;
 
         // Build a kernel handle reference so tools can call back into the kernel.
         let kernel_handle: Arc<dyn librefang_runtime::kernel_handle::KernelHandle> =
@@ -2253,11 +2291,12 @@ impl LibreFangKernel {
             &resume_cfg.tts,
         );
 
-        let result = execute_tool_raw(
+        let result = execute_tool_raw_with_taint(
             &deferred.tool_use_id,
             &deferred.tool_name,
             &deferred.input,
             &ctx,
+            deferred.taint_egress.as_ref(),
         )
         .await;
 
@@ -2270,13 +2309,15 @@ impl LibreFangKernel {
     /// always reloads the latest persisted session just before writing and only
     /// patches against that snapshot. If another writer already persisted the same
     /// terminal result, this becomes a no-op instead of appending a duplicate.
+    ///
+    /// Returns `true` only when the session exists, is owned by `agent_id`, and now holds the resolved result.
     async fn replace_tool_result_in_session(
         &self,
         agent_id: &AgentId,
         preferred_session: Option<librefang_types::agent::SessionId>,
         tool_use_id: &str,
         result: &librefang_types::tool::ToolResult,
-    ) {
+    ) -> bool {
         // The deferred execution names the session the turn actually ran in.
         // Falling back to the registry's canonical session would patch a
         // different row whenever the REST body pinned a session id (#8709).
@@ -2289,7 +2330,7 @@ impl LibreFangKernel {
                         agent_id = %agent_id,
                         "replace_tool_result_in_session: agent not found in registry"
                     );
-                    return;
+                    return false;
                 }
             },
         };
@@ -2299,26 +2340,30 @@ impl LibreFangKernel {
             Ok(None) => {
                 warn!(
                     agent_id = %agent_id,
+                    session_id = %session_id,
                     "replace_tool_result_in_session: session not found"
                 );
-                return;
+                return false;
             }
             Err(e) => {
                 warn!(
                     agent_id = %agent_id,
+                    session_id = %session_id,
                     error = %e,
                     "replace_tool_result_in_session: failed to load session"
                 );
-                return;
+                return false;
             }
         };
 
         if session.agent_id != *agent_id {
             warn!(
                 agent_id = %agent_id,
+                session_id = %session_id,
+                owner_agent_id = %session.agent_id,
                 "replace_tool_result_in_session: resolved session belongs to another agent — refusing to patch"
             );
-            return;
+            return false;
         }
 
         fn reconcile_tool_result(
@@ -2409,7 +2454,7 @@ impl LibreFangKernel {
                 tool_use_id,
                 "replace_tool_result_in_session: terminal result already present or no writable message found"
             );
-            return;
+            return false;
         }
 
         let persisted_session = match self.memory.substrate.get_session_async(session_id).await {
@@ -2419,7 +2464,7 @@ impl LibreFangKernel {
                     agent_id = %agent_id,
                     "replace_tool_result_in_session: session disappeared before reconcile-save"
                 );
-                return;
+                return false;
             }
             Err(e) => {
                 warn!(
@@ -2427,7 +2472,7 @@ impl LibreFangKernel {
                     error = %e,
                     "replace_tool_result_in_session: failed to reload latest session"
                 );
-                return;
+                return false;
             }
         };
 
@@ -2436,16 +2481,20 @@ impl LibreFangKernel {
             if let Err(e) = self.memory.substrate.save_session_async(&session).await {
                 warn!(
                     agent_id = %agent_id,
+                    session_id = %session_id,
                     error = %e,
                     "replace_tool_result_in_session: failed to save session"
                 );
+                return false;
             }
+            true
         } else {
             debug!(
                 agent_id = %agent_id,
                 tool_use_id,
                 "replace_tool_result_in_session: terminal result already present or no writable message found"
             );
+            false
         }
     }
 
@@ -2649,11 +2698,11 @@ mod approval_resume_target_tests {
             workspace_root: None,
             force_human: false,
             session_id: session,
+            taint_egress: None,
         }
     }
 
-    /// #8709: a REST turn has no channel/sender, but it does have a session;
-    /// it must resume instead of being left idle.
+    /// #8709: a REST turn has no channel/sender, but it does have a session; it must resume instead of being left idle.
     #[test]
     fn a_session_only_turn_resumes_in_its_session() {
         let session = SessionId::new();
