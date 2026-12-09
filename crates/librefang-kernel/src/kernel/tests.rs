@@ -23638,7 +23638,7 @@ fn shutdown_publishes_kernel_stopping() {
 /// through the boot-level wrapper, so this covers the kernel wiring and not
 /// just `realign_reasoning`.
 #[tokio::test(flavor = "multi_thread")]
-async fn failover_to_an_uncatalogued_provider_drops_the_primary_rung() {
+async fn failover_to_an_uncatalogued_provider_coerces_the_primary_rung() {
     use librefang_runtime::llm_driver::{
         CompletionRequest, CompletionResponse, LlmDriver, LlmError,
     };
@@ -23750,8 +23750,8 @@ async fn failover_to_an_uncatalogued_provider_drops_the_primary_rung() {
             .as_ref()
             .and_then(|t| t.reasoning_effort.as_ref())
             .map(|m| m.as_str()),
-        None,
-        "xhigh must not be forwarded to uncatalogued customgw:m"
+        Some("high"),
+        "xhigh is coerced for uncatalogued customgw:m, as it would be on the primary path"
     );
     assert_eq!(seen[0].reasoning_policy, ReasoningEffortPolicy::default());
 }

@@ -763,12 +763,13 @@ pub enum SearchProvider {
     Perplexity,
     /// Jina AI search.
     Jina,
+    /// Keenable web search (works without an API key; a key is optional).
+    Keenable,
     /// DuckDuckGo HTML (no API key needed).
     DuckDuckGo,
     /// SearXNG self-hosted search (no API key needed).
     Searxng,
-    /// Auto-select based on available API keys
-    /// (Tavily → Brave → Jina → Perplexity → Searxng → DuckDuckGo).
+    /// Auto-select based on available API keys (Tavily → Brave → Jina → Keenable → Perplexity → Searxng → DuckDuckGo; Keenable only when its API key is set).
     #[default]
     Auto,
 }
@@ -793,6 +794,8 @@ pub struct WebConfig {
     pub perplexity: PerplexitySearchConfig,
     /// Jina Search configuration.
     pub jina: JinaSearchConfig,
+    /// Keenable Search configuration.
+    pub keenable: KeenableSearchConfig,
     /// SearXNG self-hosted search configuration.
     pub searxng: SearxngSearchConfig,
     /// Web fetch configuration.
@@ -813,6 +816,7 @@ impl Default for WebConfig {
             tavily: TavilySearchConfig::default(),
             perplexity: PerplexitySearchConfig::default(),
             jina: JinaSearchConfig::default(),
+            keenable: KeenableSearchConfig::default(),
             searxng: SearxngSearchConfig::default(),
             fetch: WebFetchConfig::default(),
         }
@@ -887,6 +891,24 @@ impl Default for PerplexitySearchConfig {
         Self {
             api_key_env: "PERPLEXITY_API_KEY".to_string(),
             model: "sonar".to_string(),
+        }
+    }
+}
+
+/// Keenable Search API configuration.
+///
+/// Keenable works without an API key through its public endpoint; when the env var named by `api_key_env` is set, the keyed endpoint is used instead.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct KeenableSearchConfig {
+    /// Env var name holding the (optional) API key.
+    pub api_key_env: String,
+}
+
+impl Default for KeenableSearchConfig {
+    fn default() -> Self {
+        Self {
+            api_key_env: "KEENABLE_API_KEY".to_string(),
         }
     }
 }
@@ -3082,25 +3104,12 @@ impl ReasoningEffortPolicy {
             .map(|(t, _)| t)
     }
 
-    /// Resolve the effort to send after a request is re-targeted at another
-    /// model — a failover slot, a session model switch (#8616 review).
+    /// Resolve the effort to send after a request is re-targeted at another model — a failover slot, a session model switch (#8616 review).
     ///
-    /// Reusing the primary model's token is wrong in both directions: the
-    /// fallback may declare a narrower set (so the token must be coerced), and
-    /// an undeclared fallback has no vocabulary at all, so a rung the primary
-    /// declared (`xhigh`, `medium`, `minimal`) must not leak onto its wire.
-    ///
-    /// * A declared policy behaves exactly like [`Self::coerce`].
-    /// * An undeclared policy keeps the four pre-#8591 spellings, which every
-    ///   driver can carry, and returns `None` for anything else — the caller
-    ///   clears the explicit mode, leaving "provider default".
-    pub fn resolve_for_model_switch(&self, requested: &ReasoningMode) -> Option<ReasoningMode> {
-        if self.is_declared() {
-            return Some(self.coerce(requested).effective);
-        }
-        LEGACY_REASONING_EFFORTS
-            .contains(&requested.as_str())
-            .then(|| requested.clone())
+    /// Reusing the primary model's token is wrong: the new model may declare a narrower set, or nothing at all, so a rung only the primary declared (`xhigh`, `medium`, `minimal`) must not leak onto its wire.
+    /// This is exactly [`Self::coerce`], so a model reached through failover gets the same effort it would get as the primary: a declared policy coerces to its nearest declared rung, and an undeclared one to the nearest of the four pre-#8591 rungs every driver can carry.
+    pub fn resolve_for_model_switch(&self, requested: &ReasoningMode) -> ReasoningMode {
+        self.coerce(requested).effective
     }
 }
 
