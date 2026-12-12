@@ -1041,6 +1041,9 @@ export function useChatMessages(
               ? { ...m, content: "", isStreaming: false, completedAt: new Date() }
               : m
           ));
+          // No turn runs here, so nothing else will release the agent's busy
+          // flag; without this the composer stays disabled.
+          finishTurnIfCurrent(sendAgentId, botMsg.id);
           return;
         }
         const fullContent = response.response || "";
@@ -1208,6 +1211,7 @@ export function useChatMessages(
               updateAgentMessages(sendAgentId, prev => prev.map(m =>
                 m.id === botMsg.id ? { ...m, isStreaming: false, completedAt: new Date() } : m
               ));
+              finishTurnIfCurrent(sendAgentId, botMsg.id);
             } else if (data.type === "typing") {
               if (data.state === "stop") {
                 const rafHandle = rafHandleRef.current.get(botMsg.id);
