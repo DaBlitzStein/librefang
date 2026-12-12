@@ -1033,16 +1033,21 @@ export function useChatMessages(
         });
         if (response.queued_admission_id) {
           // The conversation was busy: the message waits in the durable
-          // queue. Refresh the strip and close this bubble; there is no text
-          // because no turn ran.
+          // queue. Pin the session first (the body carries it, same as a
+          // normal response), then drop the empty bubble and release the
+          // busy flag — no turn ran, so nothing else will.
+          const autoPinArgs = {
+            sendAgentId,
+            currentAgentId: currentAgentRef.current,
+            currentSessionId: currentSessionRef.current,
+            urlSessionId: sessionId,
+            resolvedSessionId: response.session_id,
+          };
+          if (shouldAutoPinResolvedSession(autoPinArgs)) {
+            onAutoPinSession?.(autoPinArgs.resolvedSessionId);
+          }
           setQueueRevision((key) => key + 1);
-          updateAgentMessages(sendAgentId, prev => prev.map(m =>
-            m.id === botMsg.id
-              ? { ...m, content: "", isStreaming: false, completedAt: new Date() }
-              : m
-          ));
-          // No turn runs here, so nothing else will release the agent's busy
-          // flag; without this the composer stays disabled.
+          updateAgentMessages(sendAgentId, prev => prev.filter(m => m.id !== botMsg.id));
           finishTurnIfCurrent(sendAgentId, botMsg.id);
           return;
         }
@@ -1205,13 +1210,19 @@ export function useChatMessages(
               scheduleThinkingFlush(sendAgentId, botMsg.id);
             } else if (data.type === "queued") {
               // The conversation was busy: the message waits in the durable
-              // queue. Bring the strip up to date now; the bubble closes so
-              // the composer stays usable.
+              // queue and the turn runs later, outside this socket. Drop the
+              // empty bubble and detach: the kernel still emits its synthetic
+              // `typing:stop` and placeholder `response` for this request, and
+              // letting them through would paint the bubble back.
               setQueueRevision((key) => key + 1);
-              updateAgentMessages(sendAgentId, prev => prev.map(m =>
-                m.id === botMsg.id ? { ...m, isStreaming: false, completedAt: new Date() } : m
-              ));
+              const rafHandle = rafHandleRef.current.get(botMsg.id);
+              if (rafHandle !== undefined) cancelAnimationFrame(rafHandle);
+              streamingBufferRef.current.delete(botMsg.id);
+              rafHandleRef.current.delete(botMsg.id);
+              updateAgentMessages(sendAgentId, prev => prev.filter(m => m.id !== botMsg.id));
               finishTurnIfCurrent(sendAgentId, botMsg.id);
+              turn.responded = true;
+              cleanup();
             } else if (data.type === "typing") {
               if (data.state === "stop") {
                 const rafHandle = rafHandleRef.current.get(botMsg.id);
