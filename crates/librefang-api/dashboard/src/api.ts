@@ -590,6 +590,9 @@ export interface AgentSessionResponse {
 
 export interface AgentMessageResponse {
   response?: string;
+  /** Set when the conversation was busy and the message went to the turn
+   *  queue instead of running (HTTP 202); the id the queue surface uses. */
+  queued_admission_id?: string;
   input_tokens?: number;
   output_tokens?: number;
   iterations?: number;

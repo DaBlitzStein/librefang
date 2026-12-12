@@ -510,6 +510,9 @@ export function useChatMessages(
   // (see agentQueries.session). Imperative fetchQuery rather than useQuery
   // because the load is gated on `sessionVersion` and `sessionCache`.
   const queryClient = useQueryClient();
+  // Bumped whenever a send was queued instead of run; the page passes it to
+  // the queue strip so a queued message shows at once, not on the next poll.
+  const [queueRevision, setQueueRevision] = useState(0);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [compactedSummary, setCompactedSummary] = useState<string | null>(null);
   const [isCompacting, setIsCompacting] = useState(false);
@@ -1028,6 +1031,18 @@ export function useChatMessages(
             attachments: hasAttachments ? attachments : undefined,
           },
         });
+        if (response.queued_admission_id) {
+          // The conversation was busy: the message waits in the durable
+          // queue. Refresh the strip and close this bubble; there is no text
+          // because no turn ran.
+          setQueueRevision((key) => key + 1);
+          updateAgentMessages(sendAgentId, prev => prev.map(m =>
+            m.id === botMsg.id
+              ? { ...m, content: "", isStreaming: false, completedAt: new Date() }
+              : m
+          ));
+          return;
+        }
         const fullContent = response.response || "";
         // Reify the response patch as a pure mapper so the cache seed
         // below sees the same fields the live state update enqueues.
@@ -1185,6 +1200,14 @@ export function useChatMessages(
                 thinkingBufferRef.current.set(botMsg.id, tPrev + chunk);
               }
               scheduleThinkingFlush(sendAgentId, botMsg.id);
+            } else if (data.type === "queued") {
+              // The conversation was busy: the message waits in the durable
+              // queue. Bring the strip up to date now; the bubble closes so
+              // the composer stays usable.
+              setQueueRevision((key) => key + 1);
+              updateAgentMessages(sendAgentId, prev => prev.map(m =>
+                m.id === botMsg.id ? { ...m, isStreaming: false, completedAt: new Date() } : m
+              ));
             } else if (data.type === "typing") {
               if (data.state === "stop") {
                 const rafHandle = rafHandleRef.current.get(botMsg.id);
@@ -1456,7 +1479,7 @@ export function useChatMessages(
     }
   }, [agentId, updateAgentMessages, finishTurnIfCurrent, stopAgentMutation]);
 
-  return { messages, isLoading, sendMessage, stopMessage, clearHistory, wsConnected, ariaAnnouncement, ariaNonce, compactedSummary, isCompacting };
+  return { messages, isLoading, sendMessage, stopMessage, clearHistory, wsConnected, ariaAnnouncement, ariaNonce, compactedSummary, isCompacting, queueRevision };
 }
 
 /**
@@ -3599,7 +3622,7 @@ export function ChatPage() {
     addToast(message, "error");
   }, [addToast]);
 
-  const { messages, isLoading, sendMessage, stopMessage, clearHistory, wsConnected, ariaAnnouncement, ariaNonce, compactedSummary, isCompacting } = useChatMessages(
+  const { messages, isLoading, sendMessage, stopMessage, clearHistory, wsConnected, ariaAnnouncement, ariaNonce, compactedSummary, isCompacting, queueRevision } = useChatMessages(
     selectedAgentId || null,
     agents,
     sessionVersion,
@@ -4734,6 +4757,7 @@ export function ChatPage() {
               // The chat runs on the URL session when one is pinned, else on
               // the agent's canonical session — the same lane the kernel gates.
               sessionId={urlSessionId ?? selectedAgent?.session_id ?? ""}
+              refreshKey={queueRevision}
             />
             <ChatInput
               agentId={selectedAgentId ?? ""}

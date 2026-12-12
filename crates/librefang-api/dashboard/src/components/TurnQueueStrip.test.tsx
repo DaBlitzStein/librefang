@@ -73,6 +73,21 @@ describe("TurnQueueStrip", () => {
     await waitFor(() => expect(screen.queryByText("first")).not.toBeInTheDocument());
   });
 
+  it("refetches immediately when the refresh key changes", async () => {
+    vi.mocked(http.getTurnQueue)
+      .mockResolvedValueOnce(lane())
+      .mockResolvedValueOnce(lane({ pending: [entry("adm-9", "queued just now")] }));
+    const { rerender } = render(
+      <TurnQueueStrip agentId="a1" sessionId="s1" refreshKey={0} />
+    );
+    await waitFor(() => expect(http.getTurnQueue).toHaveBeenCalledTimes(1));
+
+    // A `queued` frame from the turn bumps the key; the strip must not wait
+    // for its poll to show the new entry.
+    rerender(<TurnQueueStrip agentId="a1" sessionId="s1" refreshKey={1} />);
+    expect(await screen.findByText("queued just now")).toBeInTheDocument();
+  });
+
   it("surfaces an interrupted turn and pauses the lane", async () => {
     vi.mocked(http.getTurnQueue)
       .mockResolvedValueOnce(lane({ lost: [entry("adm-lost", "was running")] }))
