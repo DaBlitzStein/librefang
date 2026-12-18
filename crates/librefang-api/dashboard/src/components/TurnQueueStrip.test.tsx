@@ -16,11 +16,18 @@ vi.mock("react-i18next", async () => {
   };
 });
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { render as rtlRender, screen, waitFor } from "@testing-library/react";
+import type { ReactElement } from "react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TurnQueueStrip } from "./TurnQueueStrip";
 import * as http from "../lib/http/client";
+import { createQueryClientWrapper } from "../lib/test/query-client";
+
+function render(ui: ReactElement) {
+  const { wrapper } = createQueryClientWrapper();
+  return rtlRender(ui, { wrapper });
+}
 
 vi.mock("../lib/http/client", () => ({
   getTurnQueue: vi.fn(),
@@ -71,6 +78,21 @@ describe("TurnQueueStrip", () => {
     await userEvent.click(screen.getByLabelText("chat.queue_discard_entry:1"));
     expect(http.discardQueuedTurn).toHaveBeenCalledWith("a1", "adm-1");
     await waitFor(() => expect(screen.queryByText("first")).not.toBeInTheDocument());
+  });
+
+  it("refetches immediately when the refresh key changes", async () => {
+    vi.mocked(http.getTurnQueue)
+      .mockResolvedValueOnce(lane())
+      .mockResolvedValueOnce(lane({ pending: [entry("adm-9", "queued just now")] }));
+    const { rerender } = render(
+      <TurnQueueStrip agentId="a1" sessionId="s1" refreshKey={0} />
+    );
+    await waitFor(() => expect(http.getTurnQueue).toHaveBeenCalledTimes(1));
+
+    // A `queued` frame from the turn bumps the key; the strip must not wait
+    // for its poll to show the new entry.
+    rerender(<TurnQueueStrip agentId="a1" sessionId="s1" refreshKey={1} />);
+    expect(await screen.findByText("queued just now")).toBeInTheDocument();
   });
 
   it("surfaces an interrupted turn and pauses the lane", async () => {

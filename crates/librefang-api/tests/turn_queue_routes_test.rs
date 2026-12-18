@@ -5,14 +5,16 @@
 //! (`server::build_router`) with `tower::ServiceExt::oneshot`, so the real auth
 //! middleware and handlers are in play, and seed the lane through the same
 //! `TurnQueueStore` the gate writes through. No LLM call happens: a queued row
-//! is only replayed by a runner, and none of these tests leaves a runner
-//! waiting on a lane.
+//! is only replayed by a runner. The first test ends with a `resume`, which
+//! spawns the drainer on purpose; nothing is asserted after it, and the
+//! harness's `Drop` shuts the kernel down.
 //!
 //! Routes covered:
 //!   GET    /api/agents/{id}/queue            (list, 400 without session_id)
 //!   POST   /api/agents/{id}/queue/pause      (read back as paused)
 //!   POST   /api/agents/{id}/queue/resume     (read back as running)
 //!   DELETE /api/agents/{id}/queue/{admission} (discard, 404 for another agent)
+//!   all four: 404 for a `User` who does not author the agent
 //!
 //! Run: cargo test -p librefang-api --test turn_queue_routes_test
 
@@ -42,6 +44,10 @@ impl Drop for Harness {
 }
 
 async fn boot() -> Harness {
+    boot_with_users(Vec::new()).await
+}
+
+async fn boot_with_users(users: Vec<librefang_types::config::UserConfig>) -> Harness {
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(tmp.path().join("data")).expect("data dir");
     let config = KernelConfig {
@@ -57,6 +63,7 @@ async fn boot() -> Harness {
             extra_params: Default::default(),
             cli_profile_dirs: Vec::new(),
         },
+        users,
         ..KernelConfig::default()
     };
     let kernel = Arc::new(LibreFangKernel::boot_with_config(config).expect("kernel boot"));
@@ -86,10 +93,19 @@ fn store(state: &Arc<AppState>) -> TurnQueueStore {
 }
 
 fn request(method: Method, path: &str, body: Option<serde_json::Value>) -> Request<Body> {
+    request_as(TEST_TOKEN, method, path, body)
+}
+
+fn request_as(
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Request<Body> {
     let builder = Request::builder()
         .method(method)
         .uri(path)
-        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        .header("authorization", format!("Bearer {token}"));
     match body {
         Some(value) => builder
             .header("content-type", "application/json")
@@ -130,50 +146,6 @@ async fn queue_routes_list_pause_resume_and_discard() {
     assert_eq!(lane["paused"], false);
     assert_eq!(lane["pending"].as_array().expect("pending").len(), 0);
 
-    // Pause, then read it back.
-    let (status, _) = call(
-        &harness.app,
-        request(
-            Method::POST,
-            &format!("/api/agents/{agent}/queue/pause"),
-            Some(serde_json::json!({ "session_id": session.to_string() })),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (_, lane) = call(
-        &harness.app,
-        request(
-            Method::GET,
-            &format!("/api/agents/{agent}/queue?session_id={session}"),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(lane["paused"], true);
-
-    // Resume an empty lane (no runner has anything to drain).
-    let (status, _) = call(
-        &harness.app,
-        request(
-            Method::POST,
-            &format!("/api/agents/{agent}/queue/resume"),
-            Some(serde_json::json!({ "session_id": session.to_string() })),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (_, lane) = call(
-        &harness.app,
-        request(
-            Method::GET,
-            &format!("/api/agents/{agent}/queue?session_id={session}"),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(lane["paused"], false);
-
     // Enqueue two turns the way the gate does, then list them in order.
     let first = queue
         .enqueue(
@@ -209,6 +181,29 @@ async fn queue_routes_list_pause_resume_and_discard() {
     assert_eq!(pending[0]["body"], "first queued");
     assert_eq!(pending[1]["body"], "second queued");
 
+    // Pause with work queued, and read it back: the rows stay listed.
+    let (status, _) = call(
+        &harness.app,
+        request(
+            Method::POST,
+            &format!("/api/agents/{agent}/queue/pause"),
+            Some(serde_json::json!({ "session_id": session.to_string() })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, lane) = call(
+        &harness.app,
+        request(
+            Method::GET,
+            &format!("/api/agents/{agent}/queue?session_id={session}"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(lane["paused"], true);
+    assert_eq!(lane["pending"].as_array().expect("pending").len(), 2);
+
     // Discard the head; the list reflects it.
     let (status, body) = call(
         &harness.app,
@@ -231,6 +226,22 @@ async fn queue_routes_list_pause_resume_and_discard() {
     )
     .await;
     assert_eq!(lane["pending"].as_array().expect("pending").len(), 1);
+
+    // Resume last: this is the call that spawns a drainer, so nothing after
+    // it may assume the lane is still holding the remaining row untouched.
+    let (status, body) = call(
+        &harness.app,
+        request(
+            Method::POST,
+            &format!("/api/agents/{agent}/queue/resume"),
+            Some(serde_json::json!({ "session_id": session.to_string() })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Read the resumed state from the answer, not from the lane: the drainer
+    // this call starts may already have claimed the remaining row.
+    assert_eq!(body["paused"], false);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -267,6 +278,110 @@ async fn discard_cannot_reach_another_agents_lane() {
             .len(),
         1
     );
+}
+
+/// A queued turn's body is the operator's message, so the lane is owner-scoped like the session it belongs to: a `User` who does not author the agent gets 404 on every queue route, and the lane is untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_routes_hide_another_users_lane() {
+    const ALICE_KEY: &str = "alice-queue-key";
+    const BOB_KEY: &str = "bob-queue-key";
+    let users = [("Alice", ALICE_KEY), ("Bob", BOB_KEY)]
+        .into_iter()
+        .map(|(name, key)| librefang_types::config::UserConfig {
+            name: name.to_string(),
+            role: "user".to_string(),
+            api_key_hash: Some(
+                librefang_api::password_hash::hash_password(key).expect("hash test key"),
+            ),
+            ..Default::default()
+        })
+        .collect();
+    let harness = boot_with_users(users).await;
+    let alices_agent = harness
+        .state
+        .kernel
+        .spawn_agent_typed(AgentManifest {
+            name: "queue-alice".to_string(),
+            author: "Alice".to_string(),
+            source_template: None,
+            ..AgentManifest::default()
+        })
+        .expect("spawn_agent");
+    let session = SessionId::new();
+    let entry = store(&harness.state)
+        .enqueue(
+            &alices_agent.to_string(),
+            &session.to_string(),
+            "Alice",
+            "webui",
+            "private message",
+        )
+        .expect("enqueue");
+    let lane_path = format!("/api/agents/{alices_agent}/queue?session_id={session}");
+
+    let (status, body) = call(
+        &harness.app,
+        request_as(BOB_KEY, Method::GET, &lane_path, None),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a non-owner must not read the lane: {body}"
+    );
+    assert!(!body.to_string().contains("private message"));
+
+    for (method, path, payload) in [
+        (
+            Method::POST,
+            format!("/api/agents/{alices_agent}/queue/pause"),
+            Some(serde_json::json!({ "session_id": session.to_string() })),
+        ),
+        (
+            Method::POST,
+            format!("/api/agents/{alices_agent}/queue/resume"),
+            Some(serde_json::json!({ "session_id": session.to_string() })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/agents/{alices_agent}/queue/{}", entry.admission_id),
+            None,
+        ),
+    ] {
+        let (status, _) = call(
+            &harness.app,
+            request_as(BOB_KEY, method.clone(), &path, payload),
+        )
+        .await;
+        assert!(
+            status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN,
+            "{method} {path} must be refused for a non-owner, got {status}"
+        );
+    }
+    assert!(!store(&harness.state)
+        .is_paused(&alices_agent.to_string(), &session.to_string())
+        .expect("pause read"));
+    assert_eq!(
+        store(&harness.state)
+            .lane(&alices_agent.to_string(), &session.to_string())
+            .expect("lane")
+            .len(),
+        1,
+        "a refused discard must leave the row"
+    );
+
+    // The author still reads their own lane.
+    let (status, body) = call(
+        &harness.app,
+        request_as(ALICE_KEY, Method::GET, &lane_path, None),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the author must keep the lane: {body}"
+    );
+    assert_eq!(body["pending"][0]["body"], "private message");
 }
 
 #[tokio::test(flavor = "multi_thread")]
